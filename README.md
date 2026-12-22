@@ -72,6 +72,23 @@ Build the helpers with `npm run build:agent:win` (instead of `build:agent`, whic
 
 Like the Mac agent, the Windows agent stays off until you set `BAMBU_WIN_AGENT=1`; it then uses Studio's own login for cloud features such as `print_history`. Cloud HTTPS works without `SSL_CERT_FILE` on Windows. The helpers load the plugin's DLLs only from the plugins folder and System32; `--check-plugin` also loads `BambuSource.dll` to confirm the camera's DLLs resolve. For camera stills on Windows use `source=preview` on the X2D: the Windows plugin answers this server's live-video request with "The specified resource is forbidden", so the live path falls back to LAN Only Liveview (RTSPS) or SD recordings. Pause, resume and stop in cloud mode aren't available on Windows (`setup:signing` is Linux-only); use LAN mode for those. Running npm test on Windows needs openssl on PATH. Git for Windows includes it, but a default install doesn't put it on PATH: add `C:\Program Files\Git\usr\bin` (or `C:\Program Files\Git\mingw64\bin`) to PATH first.
 
+## Serving over HTTP
+
+By default the server speaks MCP over stdio. To reach it from a remote MCP client (Composio, or any
+client that takes a URL), run it as a streamable HTTP server with a bearer token:
+
+```sh
+MCP_TRANSPORT=http MCP_AUTH_TOKEN="$(cat /path/to/token)" node dist/index.js
+```
+
+- `MCP_HTTP_HOST` and `MCP_HTTP_PORT` choose the listener (default `127.0.0.1:8787`); `MCP_HTTP_PATH` the
+  path (default `/mcp`).
+- Every request must carry `Authorization: Bearer <token>`. The server refuses to start without a token of
+  at least 32 characters, and answers 401 to anything else.
+- It is stateless: every request gets its own MCP server, while printers, previews and other tool state are
+  shared, so a `preview_id` from `preflight_print` is accepted by `print_file` in a later request.
+- Keep the listener on loopback and publish it through an authenticated proxy or tunnel.
+
 ## From model to print
 
 ### 01 · Find a design

@@ -1,3 +1,5 @@
+import fs from "node:fs";
+import path from "node:path";
 /**
  * How a print job reaches the printer's storage, decided from a fresh printer report.
  *
@@ -8,9 +10,12 @@
  */
 export type PrintRoute = { emmc: boolean; cloud: boolean } | { error: string };
 
-export function printRoute(status: any, offLan = false): PrintRoute {
+export function printRoute(status: any, offLan = false, printsWithoutSd = false): PrintRoute {
   if (status?.sdcard !== false) return { emmc: false, cloud: offLan };
   if (emmcPrintSupported(status?.fun2)) return { emmc: true, cloud: true };
+  // Bambu Studio sends a job to a printer without a card through the cloud when the model allows it
+  // (SelectMachine::update_show_status, PrintJob: no SD and no eMMC printing means cloud only).
+  if (printsWithoutSd) return { emmc: false, cloud: true };
   return { error: "The printer reports no SD card, and support for printing from internal storage is unknown or absent. Insert an SD card. Nothing was submitted." };
 }
 
@@ -26,4 +31,17 @@ export function hexDigit(value: unknown, offset: number): number | undefined {
   const digits = value.trim().replace(/^0x/i, "");
   if (digits.length <= offset || !/^[0-9a-f]+$/i.test(digits)) return;
   return parseInt(digits[digits.length - 1 - offset], 16);
+}
+
+/** Whether Bambu Studio lets this model print without an SD card: `print.support_print_without_sd` in its printer
+ * definition (resources/printers/<model id>.json, default section "00.00.00.00"). False when unknown. */
+export function modelPrintsWithoutSd(modelId: string | null | undefined, resources: string | undefined,
+    read: (file: string) => string = (f) => fs.readFileSync(f, "utf8")): boolean {
+  if (!modelId || !resources || !/^[A-Za-z0-9-]+$/.test(modelId)) return false;
+  try {
+    const def = JSON.parse(read(path.join(resources, "printers", `${modelId}.json`)));
+    return def?.["00.00.00.00"]?.print?.support_print_without_sd === true;
+  } catch {
+    return false;
+  }
 }

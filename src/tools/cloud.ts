@@ -21,7 +21,7 @@ import { insecureTls, printerCaFiles } from "../printer-ca.js";
 import { describeAlerts } from "../hms.js";
 import { CloudAgentStartupError, getCloudAgent } from "../cloud-agent.js";
 import { describePrintResult, jobStarted, type PrintOutcome } from "../print-result.js";
-import { printRoute } from "../print-route.js";
+import { modelPrintsWithoutSd, printRoute } from "../print-route.js";
 import { assessFilament, slotLabel, type SliceInfo } from "../print-preflight.js";
 import { fileSha256, PrintRecipes, recipeName } from "../print-recipes.js";
 import { amsMappingInput, mappingArrays, mappingObject, resolveMapping, selectionKey, type AmsMapping, type AmsMappingInput } from "../ams-mapping.js";
@@ -827,7 +827,8 @@ export function registerCloudTools(server: McpServer, fleet: FleetManager, recip
       // Fresh state decides the route (see print-route.ts).
       const state = await conn.mqtt.requestStatus().catch(() => undefined);
       if (!state?.gcode_state) return outcomeResult("not_sent", "Could not read the printer's current state. Check get_status and try again. Nothing was submitted.", true);
-      const route = printRoute(state, conn.mqtt.viaCloud);
+      const route = printRoute(state, conn.mqtt.viaCloud,
+        modelPrintsWithoutSd(inspectionProfile(conn.config.serialNumber).model_id, envPath("BAMBU_STUDIO_RESOURCES")));
       if ("error" in route) return outcomeResult("not_sent", route.error, true);
       agent.setAccessCode(conn.config.accessCode);
       let r;

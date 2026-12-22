@@ -4,7 +4,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { printRoute, emmcPrintSupported } from '../dist/print-route.js';
+import { printRoute, emmcPrintSupported, modelPrintsWithoutSd } from '../dist/print-route.js';
 import { pythonBin } from '../dist/python.js';
 import { PrintRecipes } from '../dist/print-recipes.js';
 import { registerCloudTools, setStartPollMs } from '../dist/tools/cloud.js';
@@ -26,6 +26,27 @@ test('unknown SD state keeps the local route', () => {
 
 test('no SD card on an eMMC printer (X2D report) goes through the cloud to eMMC', () => {
   assert.deepEqual(printRoute({ sdcard: false, fun2: '10000B7B77' }), { emmc: true, cloud: true });
+});
+
+test('no SD card and no eMMC printing goes through the cloud only when the model prints without a card', () => {
+  // X1 Carbon report without a card: fun2 bit 0 clear; Studio's BL-P001.json sets support_print_without_sd
+  assert.deepEqual(printRoute({ sdcard: false, fun2: '1000' }, false, true), { emmc: false, cloud: true });
+  assert.ok('error' in printRoute({ sdcard: false, fun2: '1000' }, false, false));
+  assert.ok('error' in printRoute({ sdcard: false, fun2: '1000' }));
+});
+
+test("support_print_without_sd is read from Studio's printer definition", () => {
+  const defs = {
+    '/res/printers/BL-P001.json': JSON.stringify({ '00.00.00.00': { print: { support_print_without_sd: true } } }),
+    '/res/printers/N9.json': JSON.stringify({ '00.00.00.00': { print: { support_print_without_sd: false } } }),
+  };
+  const read = (f) => { if (!(f in defs)) throw new Error('ENOENT'); return defs[f]; };
+  assert.equal(modelPrintsWithoutSd('BL-P001', '/res', read), true);
+  assert.equal(modelPrintsWithoutSd('N9', '/res', read), false);
+  assert.equal(modelPrintsWithoutSd('O1D', '/res', read), false);  // definition missing
+  assert.equal(modelPrintsWithoutSd(null, '/res', read), false);
+  assert.equal(modelPrintsWithoutSd('BL-P001', undefined, read), false);
+  assert.equal(modelPrintsWithoutSd('../BL-P001', '/res', read), false);
 });
 
 test('no SD card and no eMMC support is refused before anything is sent', () => {

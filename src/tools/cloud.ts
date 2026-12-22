@@ -368,6 +368,18 @@ export function frameSource(image: Content | null | undefined): string | undefin
 
 // Why the last live frame attempt for a printer failed, when the reply should say so (a refused certificate).
 const liveFrameNotes = new Map<string, string>();
+
+/** Tool state that must outlive one McpServer: over HTTP every request gets its own server, and a preview
+ * issued in one request must still be accepted by print_file in the next. */
+export type CloudState = {
+  previews: Map<string, { file: string; sha256: string; printer: string; plate: number; selection: string; expires: number }>;
+  viewHeights: Map<string, number>;  // last bed height commanded by view_height_mm, per printer
+  uncertainHome: Set<string>;
+  lastWatch: Map<string, { job: string; at: number; layer: number; image: Content }>;  // last watch_print frame per printer
+};
+export function newCloudState(): CloudState {
+  return { previews: new Map(), viewHeights: new Map(), uncertainHome: new Set(), lastWatch: new Map() };
+}
 function takeLiveFrameNote(printerId: string): string {
   const note = liveFrameNotes.get(printerId);
   liveFrameNotes.delete(printerId);
@@ -433,7 +445,8 @@ const plateLook = "Also check a build plate is fitted: a bare heatbed can look l
 export function registerCloudTools(server: McpServer, fleet: FleetManager, recipes = new PrintRecipes(), liveFrame = captureLiveFrame,
     motionAgent: () => MotionAgent | undefined = getCloudAgent,
     printAgent: () => (MotionAgent & { setAccessCode(code: string): void }) | undefined = getCloudAgent,
-    previewFrame = capturePreview): void {
+    previewFrame = capturePreview, state: CloudState = newCloudState()): void {
+  const { previews, viewHeights, uncertainHome, lastWatch } = state;
   const remainingGrams = z.number().finite().nonnegative().optional().describe("Measured or estimated net filament grams remaining on the explicitly selected spool (exclude spool weight)");
   const trayIndex = z.number().int().min(0).max(15);
   const mappingParam = amsMappingInput.describe("Multi-colour plates: project filament number (1-based, as in Bambu Studio) -> AMS tray index (0 = A1, 4 = B1 ... 15 = D4), one entry per filament the plate uses, e.g. {\"2\": 9, \"5\": 3}. Omit on preflight_print for suggestions.");
@@ -447,7 +460,6 @@ export function registerCloudTools(server: McpServer, fleet: FleetManager, recip
   // printer, plate and trays, within PREVIEW_TTL_MS, once. Nothing prints that was not sliced and shown first,
   // whatever the client's approval settings.
   const PREVIEW_TTL_MS = 10 * 60 * 1000;
-  const previews = new Map<string, { file: string; sha256: string; printer: string; plate: number; selection: string; expires: number }>();
   const issuePreview = async (file: string, printer: string, plate: number, selection: string) => {
     const now = Date.now();
     for (const [k, v] of previews) if (v.expires <= now) previews.delete(k);
@@ -879,9 +891,7 @@ export function registerCloudTools(server: McpServer, fleet: FleetManager, recip
   );
 
   // ---------------------------------------------------------------- camera
-  const viewHeights = new Map<string, number>();  // last bed height commanded by view_height_mm, per printer
 const inspectionInProgress = new Set<string>();
-  const uncertainHome = new Set<string>();
   server.registerTool("bed_inspection_capabilities", {
     description: "Read-only model and bed-inspection capabilities. A candidate axis describes mechanics, not permission to move. Camera setup is not proof that a live feed is available.",
     inputSchema: { printer: z.string().optional() },
@@ -1050,8 +1060,6 @@ const inspectionInProgress = new Set<string>();
       structuredContent: { saved: true, view_height_mm: Math.round(height), references: count } };
   });
 
-  // last watch_print frame per printer, so the next call can show what changed
-  const lastWatch = new Map<string, { job: string; at: number; layer: number; image: Content }>();
   server.registerTool("watch_print", {
     description: "Check on a running print in one call: state, progress, layer, time left and local finish time, printer alerts in plain words, and a live chamber frame next to the frame from the previous watch_print call for the same job. Look for spaghetti or blobs, parts knocked loose, a layer shift, or (first layers) lines not sticking. If something is wrong, pause_print and tell the user. Read-only.",
     inputSchema: { printer: z.string().optional() },

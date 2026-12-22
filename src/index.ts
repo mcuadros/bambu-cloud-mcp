@@ -2,6 +2,9 @@
 
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
+import { createServer } from "node:http";
+import { createHash, timingSafeEqual } from "node:crypto";
 import { FleetManager } from "./fleet-manager.js";
 import { awaitStartup, waitForStartupBeforeTools } from "./startup.js";
 import { ConfigReadError, loadConfig } from "./config.js";
@@ -13,14 +16,9 @@ import { registerFileTools } from "./tools/files.js";
 import { registerCameraTools } from "./tools/camera.js";
 import { registerAmsTools } from "./tools/ams.js";
 import { registerGcodeTools } from "./tools/gcode.js";
-import { registerCloudTools } from "./tools/cloud.js";
+import { newCloudState, registerCloudTools } from "./tools/cloud.js";
 import { registerPrintablesTools } from "./tools/printables.js";
 import { connectProblem, validPrinters } from "./printer-entry.js";
-
-const server = new McpServer({
-  name: "bambu-cloud-mcp",
-  version: "1.0.0",
-});
 
 const fleet = new FleetManager();
 
@@ -28,19 +26,27 @@ const fleet = new FleetManager();
 // Bambu Cloud can take 20-50 s on a cold agent, so a tool call that arrives before any printer is
 // connected waits for startup (up to 60 s) instead of failing with "No printers connected".
 let startup: Promise<void> | null = null;
-waitForStartupBeforeTools(server, awaitStartup(() => fleet.getAllPrinters().length, () => startup));
+const cloudState = newCloudState();
 
-// Register all tools
-registerManagementTools(server, fleet);
-registerStatusTools(server, fleet);
-registerPrintControlTools(server, fleet);
-registerHardwareTools(server, fleet);
-registerFileTools(server, fleet);
-registerCameraTools(server, fleet);
-registerAmsTools(server, fleet);
-registerGcodeTools(server, fleet);
-registerCloudTools(server, fleet);
-registerPrintablesTools(server);
+// One server per stdio session, or per HTTP request. Printers and tool state are shared by all of them.
+function buildServer(): McpServer {
+  const server = new McpServer({
+    name: "bambu-cloud-mcp",
+    version: "1.0.0",
+  });
+  waitForStartupBeforeTools(server, awaitStartup(() => fleet.getAllPrinters().length, () => startup));
+  registerManagementTools(server, fleet);
+  registerStatusTools(server, fleet);
+  registerPrintControlTools(server, fleet);
+  registerHardwareTools(server, fleet);
+  registerFileTools(server, fleet);
+  registerCameraTools(server, fleet);
+  registerAmsTools(server, fleet);
+  registerGcodeTools(server, fleet);
+  registerCloudTools(server, fleet, undefined, undefined, undefined, undefined, undefined, cloudState);
+  registerPrintablesTools(server);
+  return server;
+}
 
 // Connect to all configured printers on startup
 async function connectConfiguredPrinters(): Promise<void> {
@@ -93,9 +99,59 @@ async function main(): Promise<void> {
   startup = connecting.finally(() => { startup = null; });
   await Promise.race([connecting, new Promise((r) => setTimeout(r, 8000))]);
 
+  if (process.env.MCP_TRANSPORT === "http") {
+    serveHttp();
+    return;
+  }
   const transport = new StdioServerTransport();
-  await server.connect(transport);
+  await buildServer().connect(transport);
   console.error("Bambu Cloud MCP server running on stdio.");
+}
+
+// Streamable HTTP, stateless: every POST gets a fresh server. Every request must carry
+// "Authorization: Bearer $MCP_AUTH_TOKEN"; the server refuses to start without a token.
+function serveHttp(): void {
+  const token = process.env.MCP_AUTH_TOKEN || "";
+  if (token.length < 32) {
+    console.error("MCP_TRANSPORT=http needs MCP_AUTH_TOKEN (at least 32 characters).");
+    process.exit(1);
+  }
+  const want = createHash("sha256").update(`Bearer ${token}`).digest();
+  const host = process.env.MCP_HTTP_HOST || "127.0.0.1";
+  const port = Number(process.env.MCP_HTTP_PORT || 8787);
+  const mcpPath = process.env.MCP_HTTP_PATH || "/mcp";
+
+  createServer(async (req, res) => {
+    const url = new URL(req.url ?? "/", "http://localhost");
+    if (url.pathname !== mcpPath) {
+      res.writeHead(404).end();
+      return;
+    }
+    const got = createHash("sha256").update(String(req.headers.authorization ?? "")).digest();
+    if (!timingSafeEqual(got, want)) {
+      res.writeHead(401, { "WWW-Authenticate": "Bearer" }).end();
+      return;
+    }
+    if (req.method !== "POST") {
+      res.writeHead(405, { Allow: "POST" }).end();
+      return;
+    }
+    const server = buildServer();
+    const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
+    res.on("close", () => {
+      transport.close().catch(() => {});
+      server.close().catch(() => {});
+    });
+    try {
+      await server.connect(transport);
+      await transport.handleRequest(req, res);
+    } catch (err: any) {
+      console.error("HTTP request failed:", err?.message ?? err);
+      if (!res.headersSent) res.writeHead(500).end();
+    }
+  }).listen(port, host, () => {
+    console.error(`Bambu Cloud MCP server running on http://${host}:${port}${mcpPath}.`);
+  });
 }
 
 main().catch((err) => {

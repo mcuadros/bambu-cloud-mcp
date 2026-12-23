@@ -3,7 +3,7 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
-import { createServer } from "node:http";
+import { createServer, type IncomingMessage } from "node:http";
 import { createHash, timingSafeEqual } from "node:crypto";
 import { FleetManager } from "./fleet-manager.js";
 import { awaitStartup, waitForStartupBeforeTools } from "./startup.js";
@@ -110,6 +110,17 @@ async function main(): Promise<void> {
 
 // Streamable HTTP, stateless: every POST gets a fresh server. Every request must carry
 // "Authorization: Bearer $MCP_AUTH_TOKEN"; the server refuses to start without a token.
+// Replace a request's Accept header in both of Node's views of it: the SDK's request adapter reads either.
+function setAccept(req: IncomingMessage, value: string): void {
+  req.headers.accept = value;
+  const raw: string[] = [];
+  for (let i = 0; i < req.rawHeaders.length; i += 2) {
+    if (req.rawHeaders[i].toLowerCase() !== "accept") raw.push(req.rawHeaders[i], req.rawHeaders[i + 1]);
+  }
+  raw.push("Accept", value);
+  req.rawHeaders.splice(0, req.rawHeaders.length, ...raw);
+}
+
 function serveHttp(): void {
   const token = process.env.MCP_AUTH_TOKEN || "";
   if (token.length < 32) {
@@ -122,6 +133,12 @@ function serveHttp(): void {
   const mcpPath = process.env.MCP_HTTP_PATH || "/mcp";
 
   createServer(async (req, res) => {
+    const started = Date.now();
+    const accept = String(req.headers.accept ?? "");
+    res.on("finish", () => {
+      const agent = String(req.headers["user-agent"] ?? "-").slice(0, 80);
+      console.error(`http ${req.method} ${req.url} ${res.statusCode} ${Date.now() - started}ms accept=${JSON.stringify(accept)} agent=${JSON.stringify(agent)}`);
+    });
     const url = new URL(req.url ?? "/", "http://localhost");
     if (url.pathname !== mcpPath) {
       res.writeHead(404).end();
@@ -136,8 +153,12 @@ function serveHttp(): void {
       res.writeHead(405, { Allow: "POST" }).end();
       return;
     }
+    // Some clients (Composio among them) accept only JSON, or send no Accept at all, and the SDK refuses
+    // them with 406. Answer those with a plain JSON response instead of an event stream.
+    const sse = accept.includes("text/event-stream");
+    if (!sse || !accept.includes("application/json")) setAccept(req, "application/json, text/event-stream");
     const server = buildServer();
-    const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
+    const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: !sse });
     res.on("close", () => {
       transport.close().catch(() => {});
       server.close().catch(() => {});
